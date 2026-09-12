@@ -36,6 +36,13 @@ Verify all services are healthy:
 curl http://localhost:8080/health
 ```
 
+**Before running `docker compose down`**, capture the container logs — they are
+deleted with the containers and are the main way to diagnose an outage after
+the fact:
+```powershell
+scripts\capture-logs.ps1
+```
+
 ### 4. Migrate existing data (optional)
 
 If you have existing `memory.json` or `jarvis_config.json` data:

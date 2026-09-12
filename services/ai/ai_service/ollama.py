@@ -95,6 +95,7 @@ def check_ollama_health(base_url: str, timeout_seconds: float) -> OllamaHealth:
         else:
             logger.error(f"Ollama is running but no models are installed ({elapsed:.2f}s)")
     except Exception as exc:
+        elapsed = time.perf_counter() - started_at
         health = OllamaHealth(
             checked_at=time.perf_counter(),
             available=False,
@@ -102,7 +103,9 @@ def check_ollama_health(base_url: str, timeout_seconds: float) -> OllamaHealth:
             error=str(exc),
             degraded=True,
         )
-        logger.error(f"Ollama health check failed: {exc}")
+        logger.error(
+            f"Ollama health check failed after {elapsed:.2f}s ({type(exc).__name__}): {exc}"
+        )
     return health
 
 

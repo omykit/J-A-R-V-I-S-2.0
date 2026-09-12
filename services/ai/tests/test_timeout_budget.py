@@ -112,6 +112,28 @@ def test_budget_exhaustion_is_logged_at_error(monkeypatch, caplog):
     assert "AI_BUDGET_EXHAUSTED" in caplog.text
 
 
+def test_all_attempts_exhausted_is_logged_distinctly_from_budget(monkeypatch, caplog):
+    """When every model/attempt fails without the wall-clock budget running
+    out, that is a third, distinct outcome from AI_UNAVAILABLE (health gate)
+    and AI_BUDGET_EXHAUSTED (ran out of time) -- it used to log nothing."""
+    import logging
+
+    monkeypatch.setattr(
+        completion, "_request_ollama_native", lambda **kw: AIResponse(error="boom")
+    )
+    monkeypatch.setattr(
+        completion, "_request_openai_streaming", lambda **kw: AIResponse(error="boom")
+    )
+    monkeypatch.setattr(completion.time, "sleep", lambda *_a, **_kw: None)
+
+    with caplog.at_level(logging.ERROR, logger=completion.__name__):
+        result = get_ai_response("hello", health=healthy())
+
+    assert "AI_ALL_ATTEMPTS_FAILED" in caplog.text
+    assert "AI_BUDGET_EXHAUSTED" not in caplog.text
+    assert result.error == "boom"
+
+
 def test_a_fast_success_is_unaffected(monkeypatch):
     """The budget must not change the normal path in any way."""
     ok = lambda **kw: AIResponse(

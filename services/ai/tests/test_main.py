@@ -75,3 +75,48 @@ async def test_health_reports_unavailable_when_ollama_down(client, monkeypatch):
     response = await client.get("/health")
     assert response.status_code == 200
     assert response.json()["status"] == "unavailable"
+
+
+def test_update_health_logs_once_on_available_to_unavailable(monkeypatch, caplog):
+    monkeypatch.setattr(
+        main, "_ollama_health", OllamaHealth(checked_at=0.0, available=True, models={"jarvis"})
+    )
+    monkeypatch.setattr(main, "_unavailable_since", None)
+
+    with caplog.at_level("ERROR", logger="ai_service.main"):
+        main._update_health(
+            OllamaHealth(checked_at=1.0, available=False, error="connection refused")
+        )
+
+    down_logs = [r for r in caplog.records if "OLLAMA_DOWN" in r.message]
+    assert len(down_logs) == 1
+    assert "connection refused" in down_logs[0].message
+    assert main._unavailable_since is not None
+
+
+def test_update_health_logs_once_on_unavailable_to_available_with_duration(monkeypatch, caplog):
+    monkeypatch.setattr(
+        main, "_ollama_health", OllamaHealth(checked_at=0.0, available=False, error="down")
+    )
+    monkeypatch.setattr(main, "_unavailable_since", time.perf_counter() - 5)
+
+    with caplog.at_level("INFO", logger="ai_service.main"):
+        main._update_health(OllamaHealth(checked_at=1.0, available=True, models={"jarvis"}))
+
+    recovered_logs = [r for r in caplog.records if "OLLAMA_RECOVERED" in r.message]
+    assert len(recovered_logs) == 1
+    assert "outage" in recovered_logs[0].message
+    assert main._unavailable_since is None
+
+
+def test_update_health_stays_silent_when_state_unchanged(monkeypatch, caplog):
+    monkeypatch.setattr(
+        main, "_ollama_health", OllamaHealth(checked_at=0.0, available=True, models={"jarvis"})
+    )
+    monkeypatch.setattr(main, "_unavailable_since", None)
+
+    with caplog.at_level("INFO", logger="ai_service.main"):
+        main._update_health(OllamaHealth(checked_at=1.0, available=True, models={"jarvis"}))
+        main._update_health(OllamaHealth(checked_at=2.0, available=True, models={"jarvis"}))
+
+    assert not [r for r in caplog.records if "OLLAMA_DOWN" in r.message or "OLLAMA_RECOVERED" in r.message]

@@ -166,18 +166,25 @@ def _request_ollama_native(
         data=payload,
         headers={"Content-Type": "application/json", "Accept": "application/json"},
     )
+    started_at = time.perf_counter()
     try:
         with urllib.request.urlopen(request, timeout=timeout) as response:
             data = json.loads(response.read().decode("utf-8"))
+        elapsed = time.perf_counter() - started_at
         raw = data.get("message", {}).get("content", "")
         cleaned = clean_ai_response(raw)
+        logger.info(f"Ollama native request OK in {elapsed:.2f}s model={model}")
         return AIResponse(
             spoken_text=cleaned or fallback_response(),
             full_text=raw,
             model_used=model,
         )
     except Exception as exc:
-        logger.error(f"Ollama native request failed: {exc}")
+        elapsed = time.perf_counter() - started_at
+        logger.error(
+            f"Ollama native request failed after {elapsed:.2f}s model={model} "
+            f"({type(exc).__name__}): {exc}"
+        )
         return AIResponse(error=str(exc))
 
 
@@ -321,4 +328,10 @@ def get_ai_response(
             if attempt < MAX_RETRIES:
                 time.sleep(min(RETRY_DELAY_SECONDS, max(0.0, deadline - time.monotonic())))
 
+    # Every model/attempt combination failed, but within budget -- distinct
+    # from AI_UNAVAILABLE (health gate) and AI_BUDGET_EXHAUSTED (ran out of
+    # wall-clock) above, so logs can tell the three apart.
+    logger.error(
+        "AI_ALL_ATTEMPTS_FAILED models=%s last_error=%s", models, last_error or "none"
+    )
     return fallback_ai_response(error=last_error)

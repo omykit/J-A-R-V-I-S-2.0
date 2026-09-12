@@ -29,20 +29,52 @@ logger = logging.getLogger(__name__)
 
 # ── Module-level health state ──
 _ollama_health: OllamaHealth | None = None
+# Wall-clock timestamp (time.perf_counter()) of the start of the current
+# outage, so a recovery log can report how long it lasted. None while healthy.
+_unavailable_since: float | None = None
 # /chat must not trust an arbitrarily old snapshot (e.g. one taken before a
 # model was created in Ollama) — only /health used to refresh this cache, so
 # a container that never gets a /health hit would stay wrong indefinitely.
 HEALTH_CACHE_TTL_SECONDS = 30
 
 
+def _update_health(new_health: OllamaHealth) -> OllamaHealth:
+    """Store a freshly-checked health snapshot, logging only on a real
+    available <-> unavailable transition -- not on every poll. A four-minute
+    outage should be one readable log line each way, not one per check.
+    """
+    global _ollama_health, _unavailable_since
+    previous = _ollama_health
+    if previous is None:
+        # First check of this process. lifespan() already logs the initial
+        # state, so just seed the outage clock if we're starting down.
+        if not new_health.available:
+            _unavailable_since = time.perf_counter()
+    elif previous.available and not new_health.available:
+        _unavailable_since = time.perf_counter()
+        logger.error(f"OLLAMA_DOWN reason={new_health.error or 'unavailable'}")
+    elif not previous.available and new_health.available:
+        duration = (
+            time.perf_counter() - _unavailable_since
+            if _unavailable_since is not None
+            else None
+        )
+        _unavailable_since = None
+        if duration is not None:
+            logger.info(f"OLLAMA_RECOVERED after {duration:.1f}s outage")
+        else:
+            logger.info("OLLAMA_RECOVERED")
+    _ollama_health = new_health
+    return new_health
+
+
 def _get_fresh_health() -> OllamaHealth:
-    global _ollama_health
     is_stale = (
         _ollama_health is None
         or time.perf_counter() - _ollama_health.checked_at > HEALTH_CACHE_TTL_SECONDS
     )
     if is_stale:
-        _ollama_health = check_ollama_health(settings.ollama_base_url, settings.timeout_seconds)
+        return _update_health(check_ollama_health(settings.ollama_base_url, settings.timeout_seconds))
     return _ollama_health
 
 
@@ -105,7 +137,9 @@ async def _warm_up_model() -> None:
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     global _ollama_health
-    _ollama_health = check_ollama_health(settings.ollama_base_url, settings.timeout_seconds)
+    _ollama_health = _update_health(
+        check_ollama_health(settings.ollama_base_url, settings.timeout_seconds)
+    )
     if _ollama_health.available:
         logger.info(f"Ollama healthy: models={sorted(_ollama_health.models)}")
         warmup_task = asyncio.create_task(_warm_up_model())
@@ -125,7 +159,9 @@ app = FastAPI(title="JARVIS AI Service", version="1.0.0", lifespan=lifespan)
 @app.get("/health", response_model=HealthResponse)
 async def health():
     global _ollama_health
-    _ollama_health = check_ollama_health(settings.ollama_base_url, settings.timeout_seconds)
+    _ollama_health = _update_health(
+        check_ollama_health(settings.ollama_base_url, settings.timeout_seconds)
+    )
     if _ollama_health.available:
         return HealthResponse(
             status="ok",
@@ -143,13 +179,22 @@ async def health():
 # ── Fetch memories from memory service ──
 
 async def _fetch_memories() -> list[dict]:
+    started_at = time.perf_counter()
     try:
         async with httpx.AsyncClient(timeout=5.0) as client:
             response = await client.get(f"{settings.memory_service_url}/memories")
+            elapsed = time.perf_counter() - started_at
             if response.status_code == 200:
+                logger.info(f"Fetched memories in {elapsed:.2f}s")
                 return response.json()
+            logger.warning(
+                f"Memory fetch returned {response.status_code} after {elapsed:.2f}s"
+            )
     except Exception as exc:
-        logger.warning(f"Failed to fetch memories: {exc}")
+        elapsed = time.perf_counter() - started_at
+        logger.warning(
+            f"Failed to fetch memories after {elapsed:.2f}s ({type(exc).__name__}): {exc}"
+        )
     return []
 
 
