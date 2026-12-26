@@ -1,4 +1,6 @@
+import asyncio
 import re
+import unicodedata
 from datetime import datetime, timedelta
 from pydantic import BaseModel
 import httpx
@@ -17,8 +19,44 @@ from command_service.intents import (
     normalize,
 )
 from command_service.timeloc import build_time_response, current_time_in, resolve_default_zone
-from command_service.weather import get_local_timezone, get_location_response
+from command_service.weather import (
+    WEATHER_FAILED_RESPONSE,
+    WEATHER_TOTAL_BUDGET_SECONDS,
+    get_local_timezone,
+    get_location_response,
+    get_weather_response,
+)
 from command_service.config import settings
+
+# File types JARVIS may create or write. Anything else (.bat, .cmd, .ps1,
+# .exe, .vbs, ...) can be executed by Windows, so it is refused outright.
+ALLOWED_FILE_EXTENSIONS = frozenset({".txt", ".md"})
+
+_RESERVED_WINDOWS_NAMES = frozenset(
+    {"con", "prn", "aux", "nul"}
+    | {f"com{i}" for i in range(1, 10)}
+    | {f"lpt{i}" for i in range(1, 10)}
+)
+
+# Longest name the client accepts, extension included
+# (client/desktop_app.py, _safe_notes_path).
+MAX_NAME_LENGTH = 64
+
+FILE_TYPE_REFUSAL = "I can only create .txt or .md files with ordinary names, so I won't make that one."
+NAME_REJECTION = "I can only use a simple name, without slashes or folder paths."
+
+
+def is_reserved_windows_name(stem: str) -> bool:
+    """True for Windows device names (CON, NUL, COM1, ...), with or without a suffix.
+
+    NFKC-normalised first, so the superscript forms Windows also reserves
+    (COM¹ COM² COM³ LPT¹ LPT² LPT³) and fullwidth look-alikes map to their
+    ASCII names. Call it on the RAW name too: _sanitize_name strips non-ASCII,
+    which would otherwise turn "com¹" into the harmless-looking "com".
+    """
+    cleaned = unicodedata.normalize("NFKC", stem).strip().strip("\"'").strip(". ")
+    return cleaned.split(".")[0].lower() in _RESERVED_WINDOWS_NAMES
+
 
 class CommandResult(BaseModel):
     handled: bool
@@ -36,24 +74,56 @@ class CommandHandler:
 
     def describe_capabilities(self) -> str:
         return (
-            "I can open desktop apps, tell you the time and date, estimate your location, fetch weather, "
+            "I can open desktop apps, tell you the time and date, estimate your location, fetch live weather when a weather API key is configured, "
             "create folders and files, write text into files, control the ambient theme music, remember personal details, manage reminders, "
             "and route open-ended questions to my AI brain."
         )
 
     def _sanitize_name(self, value: str) -> str:
+        """Clean a spoken file/folder name; return "" if it is a path, not a name.
+
+        Path separators, drive colons and all-dot names ("..") are REJECTED
+        rather than silently rewritten: turning "../../etc/passwd" into
+        "etc passwd" quietly creates something the user never asked for.
+        Other stray punctuation is still stripped, as before.
+        """
         cleaned = value.strip().strip('"').strip("'")
-        cleaned = cleaned.replace("\\", " ").replace("/", " ")
+        if re.search(r"[\\/:]", cleaned) or re.fullmatch(r"\.+", cleaned.strip()):
+            return ""
         cleaned = re.sub(r"[^a-zA-Z0-9._\- ]", "", cleaned)
         cleaned = re.sub(r"\s+", " ", cleaned).strip(". ")
-        if len(cleaned) > 64:
-            cleaned = cleaned[:64].strip(". ")
+        if len(cleaned) > MAX_NAME_LENGTH:
+            # Shorten the stem, not the extension: losing ".bat" here would
+            # hide it from the file-type check, and losing ".md" would turn
+            # the note into a .txt.
+            tail_match = re.search(r"\.[a-zA-Z0-9]{1,10}$", cleaned)
+            tail = tail_match.group(0) if tail_match else ""
+            stem = cleaned[: len(cleaned) - len(tail)]
+            cleaned = stem[: MAX_NAME_LENGTH - len(tail)].strip(". ") + tail
         return cleaned or "note"
 
     def _ensure_text_extension(self, file_name: str) -> str:
-        if "." in file_name:
-            return file_name
-        return f"{file_name}.txt"
+        """Return a safe text-file name, or "" if the requested type is refused.
+
+        Only ALLOWED_FILE_EXTENSIONS may be created. A name with no extension
+        (or a purely numeric dot suffix such as "v1.2") gets ".txt" appended.
+        A name that ends in an extension-like suffix outside the allowlist
+        (".bat", ".cmd", ".ps1", ".exe", ...) is refused, not renamed, so the
+        user is told rather than silently given a different file.
+        """
+        stem, dot, suffix = file_name.rpartition(".")
+        if dot and suffix.isalnum() and any(ch.isalpha() for ch in suffix):
+            if f".{suffix.lower()}" not in ALLOWED_FILE_EXTENSIONS:
+                return ""
+            stem_for_check = stem
+        else:
+            stem_for_check = file_name
+            # Leave room for the suffix, or the client rejects the name after
+            # we have already told the user the file is being created.
+            file_name = file_name[: MAX_NAME_LENGTH - len(".txt")].rstrip(". ") + ".txt"
+        if is_reserved_windows_name(stem_for_check):
+            return ""
+        return file_name
 
     def _memory_list_to_dict(self, memories: list[dict] | dict) -> dict:
         if isinstance(memories, dict):
@@ -299,7 +369,10 @@ class CommandHandler:
             return CommandResult(handled=True, response="Playing the theme music.", focus_text="Ambient theme engaged.", action="music", action_target="play")
         return None
 
-    def _handle_file_operations(self, text: str) -> Optional[CommandResult]:
+    def _handle_file_operations(self, text: str, raw_text: str | None = None) -> Optional[CommandResult]:
+        # `text` is lowercased for matching. File CONTENT is taken from the
+        # original-case text so "write Hello World into notes" is not mangled.
+        raw = " ".join((raw_text if raw_text is not None else text).strip().split())
         folder_patterns = [
             r"create (?:a )?folder(?: named| called)? (.+)$",
             r"create (?:a )?folder in files(?: named| called)? (.+)$",
@@ -311,7 +384,9 @@ class CommandHandler:
             if folder_match:
                 folder_name = self._sanitize_name(folder_match.group(1))
                 if not folder_name:
-                    return CommandResult(handled=True, response="Tell me the folder name you want me to create.")
+                    return CommandResult(handled=True, response=NAME_REJECTION)
+                if is_reserved_windows_name(folder_name) or is_reserved_windows_name(folder_match.group(1)):
+                    return CommandResult(handled=True, response="That name is reserved by Windows, so I can't use it for a folder.")
                 return CommandResult(handled=True, response=f"Creating the folder {folder_name}.", action="file_op", action_target="create_folder", action_data={"name": folder_name})
 
         file_patterns = [
@@ -323,22 +398,32 @@ class CommandHandler:
         for pattern in file_patterns:
             file_match = re.search(pattern, text)
             if file_match:
-                file_name = self._ensure_text_extension(self._sanitize_name(file_match.group(1)))
-                if not file_name:
-                    return CommandResult(handled=True, response="Tell me the file name you want me to create.")
+                clean_name = self._sanitize_name(file_match.group(1))
+                if not clean_name:
+                    return CommandResult(handled=True, response=NAME_REJECTION)
+                file_name = self._ensure_text_extension(clean_name)
+                if not file_name or is_reserved_windows_name(file_match.group(1)):
+                    return CommandResult(handled=True, response=FILE_TYPE_REFUSAL)
                 return CommandResult(handled=True, response=f"Creating the note called {file_name}.", action="file_op", action_target="create_file", action_data={"name": file_name})
 
-        write_match = re.search(r"write (.+?) into ([^\n]+)$", text)
+        write_pattern = r"write (.+?) into ([^\n]+)$"
+        write_match = re.search(write_pattern, text)
         if write_match:
-            content = write_match.group(1).strip()
-            file_name = self._ensure_text_extension(self._sanitize_name(write_match.group(2)))
-            if not file_name:
-                return CommandResult(handled=True, response="Tell me which file should receive that text.")
+            raw_match = re.search(write_pattern, raw, re.IGNORECASE)
+            content = (raw_match or write_match).group(1).strip()
+            clean_name = self._sanitize_name(write_match.group(2))
+            if not clean_name:
+                return CommandResult(handled=True, response=NAME_REJECTION)
+            file_name = self._ensure_text_extension(clean_name)
+            if not file_name or is_reserved_windows_name(write_match.group(2)):
+                return CommandResult(handled=True, response=FILE_TYPE_REFUSAL)
             return CommandResult(handled=True, response=f"Writing your text into {file_name}.", action="file_op", action_target="write_file", action_data={"name": file_name, "content": content})
 
-        type_match = re.search(r"type (.+?) in (?:the )?notepad$", text)
+        type_pattern = r"type (.+?) in (?:the )?notepad$"
+        type_match = re.search(type_pattern, text)
         if type_match:
-            content = type_match.group(1).strip()
+            raw_type = re.search(type_pattern, raw, re.IGNORECASE)
+            content = (raw_type or type_match).group(1).strip()
             file_name = "jarvis_notepad_note.txt"
             return CommandResult(handled=True, response=f"Writing that into {file_name}.", action="file_op", action_target="write_file", action_data={"name": file_name, "content": content})
 
@@ -427,7 +512,7 @@ class CommandHandler:
         if text in {"who are you", "jarvis who are you"} or text.startswith("jarvis who are you"):
             return CommandResult(handled=True, response="I'm Jarvis, your local assistant on this laptop.")
         if text in {"help", "help me"} or "what can you do" in text:
-            return CommandResult(handled=True, response=self.describe_capabilities(), focus_text="Ask for apps, weather, files, or open-ended AI questions.")
+            return CommandResult(handled=True, response=self.describe_capabilities(), focus_text="Ask for apps, files, or open-ended AI questions.")
         if "what is this" in text:
             label = APP_TARGETS.get(selected_action, APP_TARGETS["chrome"])["label"]
             return CommandResult(handled=True, response=f"This is your Jarvis command center. The current highlighted action is {label}.", focus_text=f"Focused action: {label}")
@@ -439,22 +524,37 @@ class CommandHandler:
         if matches_location(text):
             return CommandResult(handled=True, response=get_location_response())
         if matches_weather(text):
-            # The deterministic WeatherAPI/OpenWeatherMap lookup was removed;
-            # weather is answered by the AI service instead.
+            # Weather is answered here, deterministically, and NEVER by the AI:
+            # the model has no weather data and would invent some.
             #
-            # This still matches at the ORIGINAL position in the chain rather
-            # than simply deleting the branch. Weather used to be tested
-            # before time and date, and dropping it outright let phrases like
-            # "what is the weather forecast for the day" fall through to
-            # matches_date and get answered with today's date. Intercepting
-            # here and routing to the AI keeps the old precedence exactly.
+            # With no API key configured this returns a fixed honest line;
+            # with a key it calls WeatherAPI / OpenWeatherMap. It stays at its
+            # original position in the chain so "what is the weather forecast
+            # for the day" is not claimed by matches_date (bare word "day").
             #
-            # weather.get_weather_response is now unused but retained, as are
-            # the two API-key settings, so restoring the deterministic path is
-            # a one-block change. weather.py must stay regardless:
-            # get_local_timezone and get_location_response live there and the
-            # time and location paths depend on them.
-            return CommandResult(handled=False, response="", action="ai_fallback")
+            # Two safeguards:
+            #  * the blocking urllib calls run in a worker thread, so a slow
+            #    provider cannot stall this service's event loop;
+            #  * any failure is caught and answered with a fixed line. An
+            #    error here would make the gateway silently fall back to the
+            #    AI, which is exactly the fabrication path being closed.
+            # The operation is bounded inside the thread (see weather.py); the
+            # wait_for below is only a backstop, since cancelling the await
+            # does not stop a worker thread.
+            try:
+                weather_resp = await asyncio.wait_for(
+                    asyncio.to_thread(
+                        get_weather_response,
+                        user_input,
+                        text,
+                        settings.weather_api_key,
+                        settings.openweather_api_key,
+                    ),
+                    timeout=WEATHER_TOTAL_BUDGET_SECONDS + 2.0,
+                )
+            except Exception:
+                weather_resp = WEATHER_FAILED_RESPONSE
+            return CommandResult(handled=True, response=weather_resp)
         music_result = self._handle_music_commands(text)
         if music_result is not None:
             return music_result
@@ -473,7 +573,7 @@ class CommandHandler:
             )
         if matches_date(text):
             return self._handle_date_request(text)
-        file_result = self._handle_file_operations(text)
+        file_result = self._handle_file_operations(text, user_input)
         if file_result is not None:
             return file_result
 

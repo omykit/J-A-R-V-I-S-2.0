@@ -207,7 +207,7 @@ Examples include:
 * Time queries
 * Location-aware time queries
 * Date queries
-* Weather functionality
+* Live weather: requires a WeatherAPI.com or OpenWeatherMap API key (`JARVIS_CMD_WEATHER_API_KEY` or `JARVIS_CMD_OPENWEATHER_API_KEY`). Without a key JARVIS says it cannot fetch weather; it never guesses.
 * Location detection
 * Structured commands
 

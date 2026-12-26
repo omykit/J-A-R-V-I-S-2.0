@@ -84,17 +84,13 @@ async def test_write_file_intent_carries_content(client):
     assert body["action_data"]["content"] == "buy milk"
 
 
-@pytest.mark.parametrize(
-    ("raw_name", "expected"),
-    [
-        ("../../etc/passwd", "etcpasswd"),
-        ("notes/../secret", "notes.. secret".replace(" ", "")),
-    ],
-)
-async def test_file_names_are_sanitized_against_traversal(client, raw_name, expected):
-    """_sanitize_name strips path separators so a spoken name can't escape
-    the client's notes/ directory."""
+@pytest.mark.parametrize("raw_name", ["../../etc/passwd", "notes/../secret"])
+async def test_file_names_are_rejected_against_traversal(client, raw_name):
+    """Path separators are REJECTED (not rewritten), so a spoken name can't
+    escape the client's notes/ directory or quietly become a different name.
+    (Previously this test only asserted the rewritten name had no slashes.)"""
     response = await client.post("/execute", json={"text": f"create a folder named {raw_name}"})
-    name = response.json()["action_data"]["name"]
-    assert "/" not in name
-    assert "\\" not in name
+    body = response.json()
+    assert body["handled"] is True
+    assert body["action"] is None
+    assert body["action_data"] is None

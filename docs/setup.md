@@ -15,9 +15,16 @@
 cp .env.example .env
 # Edit .env with your actual values:
 #   DATABASE_URL — your NeonDB connection string
-#   WEATHER_API_KEY — optional, for weather commands
-#   OPENWEATHER_API_KEY — optional, for weather commands
+#   JARVIS_CMD_WEATHER_API_KEY — optional, WeatherAPI.com key for live weather
+#   JARVIS_CMD_OPENWEATHER_API_KEY — optional, OpenWeatherMap key (used if the first is empty)
 ```
+
+Live weather needs one of those two keys. Without one, JARVIS answers weather
+questions with "I can't fetch live weather because no weather API key is
+configured" instead of guessing. After adding a key, recreate the command
+service so it picks it up (`docker compose up -d --force-recreate command-service`).
+The unprefixed `WEATHER_API_KEY` / `OPENWEATHER_API_KEY` names are read only by the
+legacy desktop app, not by the Docker services.
 
 ### 2. Create the Ollama model (if not already done)
 

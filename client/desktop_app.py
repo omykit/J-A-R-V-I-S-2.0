@@ -18,6 +18,7 @@ import re
 import sys
 import threading
 import time
+import unicodedata
 import uuid
 import webbrowser
 from pathlib import Path
@@ -36,6 +37,22 @@ logger = logging.getLogger("jarvis.client")
 
 CONFIG_PATH = ROOT_DIR / "jarvis_config.json"
 
+# File-op safety. Mirrors the command-service allowlist on purpose: the client
+# is the last boundary before the filesystem and must not rely on the sender.
+ALLOWED_FILE_EXTENSIONS = frozenset({".txt", ".md"})
+_RESERVED_WINDOWS_NAMES = frozenset(
+    {"con", "prn", "aux", "nul"}
+    | {f"com{i}" for i in range(1, 10)}
+    | {f"lpt{i}" for i in range(1, 10)}
+)
+
+
+def _is_reserved_windows_name(name: str) -> bool:
+    # NFKC maps the superscript forms Windows also reserves (COM¹ COM² COM³
+    # LPT¹ LPT² LPT³) and fullwidth look-alikes onto the ASCII names.
+    cleaned = unicodedata.normalize("NFKC", name).strip().strip("\"'").strip(". ")
+    return cleaned.split(".")[0].lower() in _RESERVED_WINDOWS_NAMES
+
 # Wake matching (3a). Session 1 took 1 minute 37 seconds and six attempts to
 # wake, and two of those failures were NOT speech-recognition errors: Vosk
 # returned "jarvis" at 0.88 confidence and "hello jarvis" at 0.81, cleanly,
@@ -50,6 +67,15 @@ WAKE_WORD = "jarvis"
 WAKE_PHRASES: list[str] = []
 
 EXIT_PHRASE = "thank you jarvis"
+
+# How this client returns answers.
+#
+# Typed input gets typed output; spoken input gets spoken output. The mode is
+# set explicitly at startup rather than inferred from where the text came
+# from, so there is no fragile "was this a terminal or a microphone" guess.
+OUTPUT_VOICE = "voice"
+OUTPUT_TEXT = "text"
+
 REMINDER_POLL_SECONDS = 30.0
 MUSIC_VOLUME = 0.3
 MUSIC_BASE_NAME = "theme"
@@ -200,6 +226,9 @@ class JarvisClient:
         # use it; a restart starts a new session.
         self.session_id = uuid.uuid4().hex
 
+        # Voice unless start_text_mode() says otherwise.
+        self.output_mode = OUTPUT_VOICE
+
         self.active = False
         self.selected_action = "chrome"
         self.last_action = "chrome"
@@ -269,24 +298,72 @@ class JarvisClient:
         self.selected_action = action_target
         self.last_action = action_target
 
+    def _safe_notes_path(self, name: object, *, is_file: bool) -> Path | None:
+        """Validate a gateway-supplied name; return a path directly inside notes/.
+
+        The command-service already sanitises names, but this is the last
+        boundary before the filesystem, so it does not trust the sender:
+        no separators, drive letters or traversal, only allowlisted file
+        types, no Windows device names, and the resolved path must be a
+        direct child of notes/.
+        """
+        if not isinstance(name, str):
+            return None
+        name = name.strip()
+        if not name or len(name) > 64:
+            return None
+        if any(ch in name for ch in '/\\:*?"<>|\x00') or name.startswith(".") or name.endswith((".", " ")):
+            return None
+        if _is_reserved_windows_name(name):
+            return None
+        if is_file and Path(name).suffix.lower() not in ALLOWED_FILE_EXTENSIONS:
+            return None
+        notes_root = self.notes_dir.resolve()
+        path = (notes_root / name).resolve()
+        if path.parent != notes_root:
+            return None
+        return path
+
+    @staticmethod
+    def _write_or_append(path: Path, content: str) -> None:
+        """Create the file exclusively; if it exists, append on a new line.
+
+        Existing contents are never truncated. Exclusive creation ("x")
+        means a file that appears between check and write is appended to,
+        not clobbered.
+        """
+        try:
+            with path.open("x", encoding="utf-8") as handle:
+                handle.write(content + "\n")
+            return
+        except FileExistsError:
+            pass
+        needs_leading_newline = False
+        with path.open("rb") as existing:
+            existing.seek(0, os.SEEK_END)
+            if existing.tell() > 0:
+                existing.seek(-1, os.SEEK_END)
+                needs_leading_newline = existing.read(1) != b"\n"
+        with path.open("a", encoding="utf-8") as handle:
+            handle.write(("\n" if needs_leading_newline else "") + content + "\n")
+
     def _execute_file_op(self, action_target: str | None, action_data: dict | None) -> None:
         data = action_data or {}
-        name = data.get("name")
-        if not name:
+        is_file = action_target in ("create_file", "write_file")
+        path = self._safe_notes_path(data.get("name"), is_file=is_file)
+        if path is None:
+            logger.warning(f"file_op_rejected:{action_target}")
             return
-        path = self.notes_dir / name
         try:
             if action_target == "create_folder":
                 path.mkdir(parents=True, exist_ok=True)
+                # Opens the notes folder itself (never a created file).
                 os.startfile(str(path.parent))
             elif action_target == "create_file":
-                path.parent.mkdir(parents=True, exist_ok=True)
                 path.touch(exist_ok=True)
-                os.startfile(str(path))
             elif action_target == "write_file":
-                path.parent.mkdir(parents=True, exist_ok=True)
-                path.write_text(str(data.get("content", "")) + "\n", encoding="utf-8")
-                os.startfile(str(path))
+                self._write_or_append(path, str(data.get("content", "")))
+            # Created/written files are deliberately NOT opened automatically.
         except OSError as exc:
             logger.warning(f"file_op_failed:{action_target}:{exc}")
 
@@ -304,8 +381,19 @@ class JarvisClient:
         return is_wake_utterance(text)
 
     def speak(self, text: str) -> None:
-        if text:
-            self.voice_engine.speak_async(text)
+        """Speak a reply, unless this client is in text mode.
+
+        This is the ONLY route from the client into the voice engine --
+        speak_async fills tts_queue, and _tts_worker is the only consumer,
+        so Piper and pyttsx3 are unreachable from here in text mode. Gating
+        at this single funnel covers every caller, including the reminder
+        poller, which start_text_mode() also starts.
+        """
+        if not text:
+            return
+        if self.output_mode == OUTPUT_TEXT:
+            return
+        self.voice_engine.speak_async(text)
 
     def on_recognized_text(self, text: str) -> None:
         # Repair known misrecognitions first, so both wake matching and the
@@ -394,6 +482,7 @@ class JarvisClient:
     # ── Lifecycle ──
 
     def start(self) -> None:
+        self.output_mode = OUTPUT_VOICE
         threading.Thread(target=self._poll_reminders_loop, daemon=True).start()
         self.voice_engine.listen_continuously(
             on_text=self.on_recognized_text,
@@ -408,6 +497,7 @@ class JarvisClient:
         replaces where the text comes from. Reminders still poll, and typing
         is an explicit act, so no wake word is required.
         """
+        self.output_mode = OUTPUT_TEXT
         threading.Thread(target=self._poll_reminders_loop, daemon=True).start()
         self.active = True
 

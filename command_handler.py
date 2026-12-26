@@ -4,6 +4,7 @@ import json
 import os
 import random
 import re
+import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -19,6 +20,47 @@ from memory_module import add_memory, add_reminder, list_memories, list_reminder
 
 
 Logger = Callable[[str], None]
+
+# File-op safety, mirrored from services/command/command_service/handler.py
+# (this legacy module cannot import the service package).
+ALLOWED_FILE_EXTENSIONS = frozenset({".txt", ".md"})
+_RESERVED_WINDOWS_NAMES = frozenset(
+    {"con", "prn", "aux", "nul"}
+    | {f"com{i}" for i in range(1, 10)}
+    | {f"lpt{i}" for i in range(1, 10)}
+)
+FILE_TYPE_REFUSAL = "I can only create .txt or .md files with ordinary names, so I won't make that one."
+NAME_REJECTION = "I can only use a simple name, without slashes or folder paths."
+
+
+def is_reserved_windows_name(stem: str) -> bool:
+    # NFKC maps COM¹ COM² COM³ LPT¹ LPT² LPT³ (also reserved by Windows) and
+    # fullwidth look-alikes onto the ASCII names. Call on the RAW name too:
+    # _sanitize_name strips non-ASCII, turning "com¹" into plain "com".
+    cleaned = unicodedata.normalize("NFKC", stem).strip().strip("\"'").strip(". ")
+    return cleaned.split(".")[0].lower() in _RESERVED_WINDOWS_NAMES
+
+
+def write_or_append(path: Path, content: str) -> None:
+    """Create the file exclusively; if it exists, append on a new line.
+
+    Existing notes are never truncated. Mirrors client/desktop_app.py.
+    """
+    try:
+        with path.open("x", encoding="utf-8") as handle:
+            handle.write(content + "\n")
+        return
+    except FileExistsError:
+        pass
+    needs_leading_newline = False
+    with path.open("rb") as existing:
+        existing.seek(0, os.SEEK_END)
+        if existing.tell() > 0:
+            existing.seek(-1, os.SEEK_END)
+            needs_leading_newline = existing.read(1) != b"\n"
+    with path.open("a", encoding="utf-8") as handle:
+        handle.write(("\n" if needs_leading_newline else "") + content + "\n")
+
 EMAIL_UNCONFIGURED_RESPONSE = (
     "Email delivery isn't configured yet, sir. I can open Gmail, but I can't send emails automatically from Jarvis yet."
 )
@@ -144,7 +186,7 @@ class CommandHandler:
 
     def describe_capabilities(self) -> str:
         return (
-            "I can open desktop apps, tell you the time and date, estimate your location, fetch weather, "
+            "I can open desktop apps, tell you the time and date, estimate your location, fetch live weather when a weather API key is configured, "
             "create folders and files, write text into files, control the ambient theme music, remember personal details, manage reminders, "
             "and route open-ended questions to my AI brain."
         )
@@ -222,7 +264,7 @@ class CommandHandler:
         if text in {"who are you", "jarvis who are you"} or text.startswith("jarvis who are you"):
             return CommandResult(True, "I'm Jarvis, your local assistant on this laptop.")
         if text in {"help", "help me"} or "what can you do" in text:
-            return CommandResult(True, self.describe_capabilities(), focus_text="Ask for apps, weather, files, or open-ended AI questions.")
+            return CommandResult(True, self.describe_capabilities(), focus_text="Ask for apps, files, or open-ended AI questions.")
         if "what is this" in text:
             label = APP_TARGETS.get(selected_action, APP_TARGETS["chrome"])["label"]
             return CommandResult(True, f"This is your Jarvis command center. The current highlighted action is {label}.", focus_text=f"Focused action: {label}")
@@ -458,8 +500,10 @@ class CommandHandler:
             if folder_match:
                 folder_name = self._sanitize_name(folder_match.group(1))
                 if not folder_name:
-                    return CommandResult(True, "Tell me the folder name you want me to create.")
-                path = self.notes_dir / folder_name
+                    return CommandResult(True, NAME_REJECTION)
+                path = self._notes_target(folder_name)
+                if path is None or is_reserved_windows_name(folder_match.group(1)):
+                    return CommandResult(True, "That name isn't allowed, so I can't use it for a folder.")
                 path.mkdir(parents=True, exist_ok=True)
                 try:
                     os.startfile(str(path.parent))
@@ -476,31 +520,32 @@ class CommandHandler:
         for pattern in file_patterns:
             file_match = re.search(pattern, text)
             if file_match:
-                file_name = self._ensure_text_extension(self._sanitize_name(file_match.group(1)))
-                if not file_name:
-                    return CommandResult(True, "Tell me the file name you want me to create.")
-                path = self.notes_dir / file_name
-                path.parent.mkdir(parents=True, exist_ok=True)
+                clean_name = self._sanitize_name(file_match.group(1))
+                if not clean_name:
+                    return CommandResult(True, NAME_REJECTION)
+                file_name = self._ensure_text_extension(clean_name)
+                if not file_name or is_reserved_windows_name(file_match.group(1)):
+                    return CommandResult(True, FILE_TYPE_REFUSAL)
+                path = self._notes_target(file_name, is_file=True)
+                if path is None:
+                    return CommandResult(True, FILE_TYPE_REFUSAL)
                 path.touch(exist_ok=True)
-                try:
-                    os.startfile(str(path))
-                except OSError:
-                    pass
-                return CommandResult(True, f"Created the note in notepad called {file_name} and opened it in Notepad.")
+                # Security: created files are never opened automatically.
+                return CommandResult(True, f"Created the note called {file_name}.")
 
         write_match = re.search(r"write (.+?) into ([^\n]+)$", text)
         if write_match:
             content = write_match.group(1).strip()
-            file_name = self._ensure_text_extension(self._sanitize_name(write_match.group(2)))
-            if not file_name:
-                return CommandResult(True, "Tell me which file should receive that text.")
-            path = self.notes_dir / file_name
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(content + "\n", encoding="utf-8")
-            try:
-                os.startfile(str(path))
-            except OSError:
-                pass
+            clean_name = self._sanitize_name(write_match.group(2))
+            if not clean_name:
+                return CommandResult(True, NAME_REJECTION)
+            file_name = self._ensure_text_extension(clean_name)
+            if not file_name or is_reserved_windows_name(write_match.group(2)):
+                return CommandResult(True, FILE_TYPE_REFUSAL)
+            path = self._notes_target(file_name, is_file=True)
+            if path is None:
+                return CommandResult(True, FILE_TYPE_REFUSAL)
+            write_or_append(path, content)
             return CommandResult(True, f"Wrote your text into {file_name}.")
 
         type_match = re.search(r"type (.+?) in (?:the )?notepad$", text)
@@ -508,19 +553,34 @@ class CommandHandler:
             content = type_match.group(1).strip()
             file_name = "jarvis_notepad_note.txt"
             path = self.notes_dir / file_name
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(content + "\n", encoding="utf-8")
-            try:
-                os.startfile(str(path))
-            except OSError:
-                pass
-            return CommandResult(True, f"I wrote that into {file_name} and opened it in Notepad.")
+            write_or_append(path, content)
+            return CommandResult(True, f"I wrote that into {file_name}.")
 
         return None
 
+    def _notes_target(self, name: str, *, is_file: bool = False) -> Path | None:
+        """Return a path directly inside notes/, or None if the name is unsafe.
+
+        Last check before the filesystem: no Windows device names, only
+        allowlisted file types, and the resolved path must be a direct child
+        of the notes directory.
+        """
+        if is_reserved_windows_name(name):
+            return None
+        if is_file and Path(name).suffix.lower() not in ALLOWED_FILE_EXTENSIONS:
+            return None
+        notes_root = self.notes_dir.resolve()
+        path = (notes_root / name).resolve()
+        if path.parent != notes_root:
+            return None
+        return path
+
     def _sanitize_name(self, value: str) -> str:
+        # Path separators, drive colons and all-dot names are rejected ("")
+        # rather than silently rewritten. Mirrors the command-service.
         cleaned = value.strip().strip('"').strip("'")
-        cleaned = cleaned.replace("\\", " ").replace("/", " ")
+        if re.search(r"[\\/:]", cleaned) or re.fullmatch(r"\.+", cleaned.strip()):
+            return ""
         cleaned = re.sub(r"[^a-zA-Z0-9._\- ]", "", cleaned)
         cleaned = re.sub(r"\s+", " ", cleaned).strip(". ")
         if len(cleaned) > 64:
@@ -528,10 +588,23 @@ class CommandHandler:
         return cleaned or "note"
 
     def _ensure_text_extension(self, file_name: str) -> str:
-        path = Path(file_name)
-        if path.suffix:
-            return file_name
-        return f"{file_name}.txt"
+        """Safe text-file name, or "" if the requested type is refused.
+
+        Mirrors the command-service: only .txt/.md; no extension (or a purely
+        numeric suffix such as "v1.2") gets ".txt"; Windows device names are
+        refused.
+        """
+        stem, dot, suffix = file_name.rpartition(".")
+        if dot and suffix.isalnum() and any(ch.isalpha() for ch in suffix):
+            if f".{suffix.lower()}" not in ALLOWED_FILE_EXTENSIONS:
+                return ""
+            stem_for_check = stem
+        else:
+            stem_for_check = file_name
+            file_name = f"{file_name}.txt"
+        if is_reserved_windows_name(stem_for_check):
+            return ""
+        return file_name
 
     def _match_action(self, text: str) -> str | None:
         for action_key, config in APP_TARGETS.items():

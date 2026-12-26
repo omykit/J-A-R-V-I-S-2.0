@@ -160,3 +160,71 @@ def test_typed_text_updates_chat_history_like_voice(client):
         {"role": "user", "content": "hello"},
         {"role": "assistant", "content": "ok"},
     ]
+
+
+# ── Output mode: typed input must never produce audio ───────────────────
+#
+# Both entry points converge on _handle_text(), which called self.speak()
+# unconditionally, so --text mode spoke its answers through Piper. speak()
+# is the only route from the client into the voice engine, so the mode is
+# gated there -- which also covers the reminder poller that start_text_mode()
+# starts, a caller a per-request flag would have missed.
+
+
+def test_voice_is_the_default_output_mode(client):
+    """A client that has called neither start() nor start_text_mode() speaks."""
+    assert client.output_mode == desktop_app.OUTPUT_VOICE
+
+    client._handle_text("what time is it in Tokyo")
+
+    assert client.voice_engine.spoken == ["ok"]
+
+
+def test_text_mode_does_not_speak_the_response(client):
+    client.start_text_mode()
+
+    client.handle_typed_text("what time is it in Tokyo")
+
+    assert client.output_mode == desktop_app.OUTPUT_TEXT
+    assert client.sent == ["what time is it in Tokyo"]   # still reaches the gateway
+    assert client.voice_engine.spoken == []              # but says nothing
+
+
+def test_text_mode_does_not_speak_gateway_errors(client, monkeypatch):
+    """_handle_text speaks an apology when the gateway fails. In text mode
+    that apology must be silent too."""
+    monkeypatch.setattr(
+        desktop_app,
+        "send_chat",
+        lambda text, **kw: SimpleNamespace(
+            error="Cannot reach the gateway", source="fallback", spoken_text="",
+            full_text="", action=None, action_target=None, action_data=None,
+        ),
+    )
+    client.start_text_mode()
+
+    client.handle_typed_text("are you there")
+
+    assert client.voice_engine.spoken == []
+
+
+def test_text_mode_does_not_speak_reminders(client):
+    """The reminder poller runs in text mode too and calls speak() directly.
+    Gating speak() is what stops it announcing aloud on a timer."""
+    client.start_text_mode()
+
+    client.speak("Reminder: call mom")
+
+    assert client.voice_engine.spoken == []
+
+
+def test_voice_mode_still_speaks_recognised_speech(client):
+    """The voice path is unchanged: a recognised utterance is still spoken."""
+    client.start_text_mode()          # prove the mode is switchable back
+    client.output_mode = desktop_app.OUTPUT_VOICE
+
+    client.on_recognized_text("jarvis")
+    client.voice_engine.spoken.clear()
+    client._handle_text("what time is it in Tokyo")
+
+    assert client.voice_engine.spoken == ["ok"]

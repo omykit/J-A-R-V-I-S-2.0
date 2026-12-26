@@ -64,7 +64,8 @@ JARVIS is a personal AI voice assistant built with a microservices architecture.
 - **Location**: `services/command/`
 - **Purpose**: Deterministic command matching (time, weather, reminders, app launch intents)
 - **Routes**: `POST /execute` — returns `CommandResult` with action intents
-- **Dependencies**: Memory Service (for memory/reminder CRUD)
+- **Dependencies**: Memory Service (for memory/reminder CRUD); WeatherAPI.com or OpenWeatherMap for live weather
+- **Weather**: answered here and never by the AI model (it has no weather data). It needs `JARVIS_CMD_WEATHER_API_KEY` (WeatherAPI.com, tried first) or `JARVIS_CMD_OPENWEATHER_API_KEY` (OpenWeatherMap). With neither set, the service replies that it cannot fetch live weather. A provider failure (bad key, unknown place, network error, missing data) is also reported honestly. The whole lookup is bounded to 20 seconds, below the gateway's 35 second wait.
 
 ### Memory Service (`:8001`)
 - **Location**: `services/memory/`
@@ -97,7 +98,8 @@ All services use `pydantic-settings` with environment variables:
 | `JARVIS_MEMORY_DATABASE_URL` | memory | `postgresql+asyncpg://...` |
 | `JARVIS_AI_OLLAMA_BASE_URL` | ai | `http://localhost:11434` |
 | `JARVIS_AI_MODEL` | ai | `jarvis` |
-| `JARVIS_CMD_WEATHER_API_KEY` | command | *(empty)* |
+| `JARVIS_CMD_WEATHER_API_KEY` | command | *(empty — live weather needs this or the next key)* |
+| `JARVIS_CMD_OPENWEATHER_API_KEY` | command | *(empty — used only if the WeatherAPI key is empty)* |
 | `JARVIS_GW_ALLOWED_ORIGINS` | gateway | `http://localhost:3000,http://localhost:19006,http://127.0.0.1:3000` |
 | `GATEWAY_URL` | client (unprefixed) | `http://localhost:8080` |
 
