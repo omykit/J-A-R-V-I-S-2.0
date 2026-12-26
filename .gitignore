@@ -62,3 +62,12 @@ legacy/for my next travel log in to.txt
 # Future environment files (keep the template tracked)
 .env.*
 !.env.example
+
+# Phase 5C voice-engine benchmark: local models (Kokoro, sherpa-onnx),
+# recorded speech and generated WAVs. Research artifacts, not source.
+benchmarks/
+
+# jarvis_cli.py launcher state (PID lock, frontend tracking) and the
+# timestamped logs it captures automatically before `docker compose down`.
+.jarvis/
+logs/
